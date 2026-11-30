@@ -836,9 +836,29 @@
     });
     clusterGroup.addLayers(layers);
 
-    if (bounds.length) {
+    if (bounds.length && !hasMapQuery()) {
       map.fitBounds(bounds, { padding: [80, 80], maxZoom: 7 });
     }
+  }
+
+  function hasMapQuery() {
+    const params = new URLSearchParams(location.search);
+    if (params.get("spot")) return true;
+    return Number.isFinite(Number(params.get("lat"))) && Number.isFinite(Number(params.get("lng")));
+  }
+
+  function focusFromQuery() {
+    const params = new URLSearchParams(location.search);
+    const spotId = params.get("spot");
+    if (spotId && markersById.has(spotId)) {
+      openSpot(markersById.get(spotId).spot, true);
+      return;
+    }
+    const lat = Number(params.get("lat"));
+    const lng = Number(params.get("lng"));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    const zoom = Number(params.get("zoom"));
+    map.setView([lat, lng], Number.isFinite(zoom) && zoom >= 5 && zoom <= 18 ? zoom : 9);
   }
 
   function bindSheetGestures() {
@@ -969,6 +989,7 @@
     applyDay(selectedDayIndex);
     renderChips(allSpots);
     placeMarkers(allSpots);
+    focusFromQuery();
     bindUi();
   }
 

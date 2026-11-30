@@ -8,6 +8,7 @@ on:
   push:
     paths:
       - "update_forecast.py"
+      - "generate_seo_pages.py"
       - "data/spots.json"
       - ".github/workflows/update.yml"
 
@@ -36,11 +37,14 @@ jobs:
       - name: Build forecast
         run: python update_forecast.py
 
+      - name: Build SEO pages
+        run: python generate_seo_pages.py
+
       - name: Commit forecast files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/forecast.json data/forecast.js
+          git add data/forecast.json data/forecast.js pref spot sitemap.xml robots.txt
           if git diff --staged --quiet; then
             echo "No forecast changes"
           else
