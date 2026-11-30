@@ -525,8 +525,15 @@
         spot.hourlyCloud = day.hourlyCloud || day.hourlyCloud || [];
         spot.condition = {
           label: day.label || day.label,
+          weather: day.weather || "",
           cloudCover: day.cloudCover ?? day.cloudCover,
           humidity: day.humidity ?? day.humidity,
+          visibility: day.visibility ?? null,
+          windSpeed: day.windSpeed ?? null,
+          windCaution: Boolean(day.windCaution),
+          precipitation: day.precipitation ?? null,
+          bestTimeStart: day.bestTimeStart || "",
+          bestTimeEnd: day.bestTimeEnd || "",
           hasForecast: true,
           moonPhase: day.moonPhaseName || day.moonPhaseName || computed.name,
           moonIllumination: day.moonIllumination ?? day.moonIllumination ?? computed.illumination,
@@ -600,7 +607,10 @@
     );
   }
 
-  function cloudIcon(value) {
+  function cloudIcon(value, weather) {
+    if (weather === "雨") return { symbol: "☔", text: "雨" };
+    if (weather === "雪") return { symbol: "❄", text: "雪" };
+    if (weather === "霧") return { symbol: "霧", text: "霧" };
     const n = Number(value);
     if (!Number.isFinite(n)) return { symbol: "–", text: "なし" };
     if (n <= 30) return { symbol: "☀", text: n + "%" };
@@ -617,7 +627,7 @@
       .filter((entry) => entry.index >= start)
       .map(({ day, index }) => {
         const label = dateLabel(day.date);
-        const cloud = cloudIcon(day.cloudCover);
+        const cloud = cloudIcon(day.cloudCover, day.weather);
         const score = Number(day.starScore) || 1;
         const age = Number.isFinite(Number(day.moonAge)) ? Number(day.moonAge).toFixed(1) : "–";
         return `<button type="button" class="cal-card score-${score}${index === selectedDayIndex ? " is-active" : ""}" data-day="${index}" aria-label="${escapeHtml(label.main)} スコア${score} 雲量${cloud.text} 月齢${age}">
@@ -690,6 +700,9 @@
         <div class="stat"><dt>月相</dt><dd>${escapeHtml(moon.name)}</dd></div>
         <div class="stat"><dt>月明かり</dt><dd>${escapeHtml(moon.illumination)}%</dd></div>
         <div class="stat"><dt>${cloudLabel}</dt><dd>${cloudText}</dd></div>
+        ${c.weather ? `<div class="stat"><dt>天気</dt><dd>${escapeHtml(c.weather)}</dd></div>` : ""}
+        ${c.bestTimeStart && c.bestTimeEnd ? `<div class="stat"><dt>見頃</dt><dd>${escapeHtml(c.bestTimeStart)}〜${escapeHtml(c.bestTimeEnd)}</dd></div>` : ""}
+        ${c.windCaution ? `<div class="stat"><dt>風</dt><dd>強風注意${c.windSpeed != null ? " " + escapeHtml(String(c.windSpeed)) + " m/s" : ""}</dd></div>` : ""}
       </dl>
       <p class="panel-moon-note">月齢 ${escapeHtml(moon.age)} 日相当 ／ 輝面比 ${escapeHtml(moon.illumination)}%（選択した日付の21時時点）</p>
       ${forecastNote}

@@ -30,6 +30,17 @@ BATCH_SIZE = 25
 SPOT_SLEEP = 0.4
 MAX_RETRIES = 4
 POLLUTION_TO_BORTLE = {"低": 3, "中": 4, "高": 6}
+# Open-Meteo の wind_speed_unit=ms。10 m/s = 36 km/h。
+WIND_CAUTION_MS = 10.0
+PRECIP_MIN_MM = 0.1
+VIS_LOW_M = 10000
+VIS_HIGH_M = 20000
+CLEAR_CLOUD = 25
+THIN_CLOUD = 60
+SCORE_CAP = 10
+BLOCKING_WEATHER = frozenset({"雨", "雪", "霧"})
+CLEAR_BLEND_AVG = 0.4
+CLEAR_BLEND_WINDOW = 0.6
 
 
 def log(msg: str) -> None:
@@ -125,9 +136,10 @@ def fetch_open_meteo_batch(coords: list[tuple[float, float]]) -> list[dict]:
     params = {
         "latitude": ",".join(f"{lat:.4f}" for lat, _ in coords),
         "longitude": ",".join(f"{lng:.4f}" for _, lng in coords),
-        "hourly": "cloud_cover,relative_humidity_2m",
+        "hourly": "cloud_cover,relative_humidity_2m,weather_code,precipitation,visibility,wind_speed_10m",
         "daily": "moon_phase,moonrise,moonset",
         "timezone": "Asia/Tokyo",
+        "wind_speed_unit": "ms",
         "forecast_days": FORECAST_DAYS,
     }
     data = http_json(f"{API_URL}?{urllib.parse.urlencode(params)}")
@@ -144,17 +156,40 @@ def fetch_open_meteo(lat: float, lng: float) -> dict:
     return fetch_open_meteo_batch([(lat, lng)])[0]
 
 
+def _at(seq: list, index: int):
+    return seq[index] if index < len(seq) else None
+
+
+def _as_int(value) -> int | None:
+    if value is None:
+        return None
+    return int(round(float(value)))
+
+
+def _as_float(value) -> float | None:
+    if value is None:
+        return None
+    return float(value)
+
+
 def hourly_index(api: dict) -> dict[str, dict]:
-    times = api.get("hourly", {}).get("time") or []
-    clouds = api.get("hourly", {}).get("cloud_cover") or []
-    hums = api.get("hourly", {}).get("relative_humidity_2m") or []
+    hourly = api.get("hourly") or {}
+    times = hourly.get("time") or []
+    clouds = hourly.get("cloud_cover") or []
+    hums = hourly.get("relative_humidity_2m") or []
+    codes = hourly.get("weather_code") or []
+    precips = hourly.get("precipitation") or []
+    visibilities = hourly.get("visibility") or []
+    winds = hourly.get("wind_speed_10m") or []
     out = {}
     for i, stamp in enumerate(times):
-        cover = clouds[i] if i < len(clouds) else None
-        hum = hums[i] if i < len(hums) else None
         out[stamp] = {
-            "cloud": None if cover is None else int(round(float(cover))),
-            "humidity": None if hum is None else int(round(float(hum))),
+            "cloud": _as_int(_at(clouds, i)),
+            "humidity": _as_int(_at(hums, i)),
+            "weatherCode": _as_int(_at(codes, i)),
+            "precipitation": _as_float(_at(precips, i)),
+            "visibility": _as_int(_at(visibilities, i)),
+            "wind": _as_float(_at(winds, i)),
         }
     return out
 
@@ -211,34 +246,166 @@ def night_hours(night_start: datetime) -> list[datetime]:
     return hours
 
 
-def score_night(avg_cloud: float, illum: int, moon_down_ratio: float, bortle: int, avg_humidity: float | None = None) -> tuple[int, int, str]:
+def humidity_penalty(avg_humidity: float | None) -> float:
+    if avg_humidity is None:
+        return 0.0
+    if avg_humidity >= 85:
+        return 10.0
+    if avg_humidity >= 75:
+        return 6.0
+    if avg_humidity >= 65:
+        return 3.0
+    return 0.0
+
+
+def visibility_delta(visibility_m: float | None) -> float:
+    """10km未満は霞、20km以上は透明度の加点。"""
+    if visibility_m is None:
+        return 0.0
+    if visibility_m < VIS_LOW_M:
+        return -5.0
+    if visibility_m >= VIS_HIGH_M:
+        return 3.0
+    return 0.0
+
+
+def cloud_weather_label(avg_cloud: float) -> str:
+    if avg_cloud <= CLEAR_CLOUD:
+        return "晴れ"
+    if avg_cloud <= THIN_CLOUD:
+        return "薄雲"
+    return "厚雲"
+
+
+def stars_for_score(score100: int) -> tuple[int, str]:
+    if score100 >= 80:
+        return 5, "観測・撮影ともに適"
+    if score100 >= 62:
+        return 4, "観測向き"
+    if score100 >= 44:
+        return 3, "条件つき可"
+    if score100 >= 26:
+        return 2, "やや不良"
+    return 1, "不向き"
+
+
+def apply_moon_label(label: str, stars: int, avg_cloud: float, illum: int, moon_down_ratio: float) -> str:
+    if moon_down_ratio < 0.25 and illum >= 70 and stars >= 3:
+        label = "月明かり注意"
+    if avg_cloud <= CLEAR_CLOUD and moon_down_ratio >= 0.6 and stars >= 4:
+        label = "新月級・観測適"
+    return label
+
+
+def raw_score(
+    avg_cloud: float,
+    illum: int,
+    moon_down_ratio: float,
+    bortle: int,
+    avg_humidity: float | None = None,
+    visibility_m: float | None = None,
+    wind_ms: float | None = None,
+) -> float:
     cloud_pts = 50 * (1 - max(0.0, min(100.0, avg_cloud)) / 100.0)
     moon_pts = 28 * (1 - illum / 100.0) + 12 * moon_down_ratio
     bortle_pts = max(0.0, 20 - max(1, bortle - 1) * 3)
-    humidity_penalty = 0.0
-    if avg_humidity is not None:
-        if avg_humidity >= 85:
-            humidity_penalty = 10.0
-        elif avg_humidity >= 75:
-            humidity_penalty = 6.0
-        elif avg_humidity >= 65:
-            humidity_penalty = 3.0
-    score100 = int(round(max(0.0, min(100.0, cloud_pts + moon_pts + bortle_pts - humidity_penalty))))
-    if score100 >= 80:
-        stars, label = 5, "観測・撮影ともに適"
-    elif score100 >= 62:
-        stars, label = 4, "観測向き"
-    elif score100 >= 44:
-        stars, label = 3, "条件つき可"
-    elif score100 >= 26:
-        stars, label = 2, "やや不良"
-    else:
-        stars, label = 1, "不向き"
-    if moon_down_ratio < 0.25 and illum >= 70 and stars >= 3:
-        label = "月明かり注意"
-    if avg_cloud <= 25 and moon_down_ratio >= 0.6 and stars >= 4:
-        label = "新月級・観測適"
+    wind_penalty = 5.0 if wind_ms is not None and wind_ms >= WIND_CAUTION_MS else 0.0
+    value = cloud_pts + moon_pts + bortle_pts - humidity_penalty(avg_humidity) + visibility_delta(visibility_m) - wind_penalty
+    return max(0.0, min(100.0, value))
+
+
+def score_night(
+    avg_cloud: float,
+    illum: int,
+    moon_down_ratio: float,
+    bortle: int,
+    avg_humidity: float | None = None,
+    visibility_m: float | None = None,
+    wind_ms: float | None = None,
+) -> tuple[int, int, str]:
+    score100 = int(round(raw_score(avg_cloud, illum, moon_down_ratio, bortle, avg_humidity, visibility_m, wind_ms)))
+    stars, label = stars_for_score(score100)
+    label = apply_moon_label(label, stars, avg_cloud, illum, moon_down_ratio)
     return stars, score100, label
+
+
+def _is_snow_code(code: int | None) -> bool:
+    return code is not None and (71 <= code <= 77 or code in (85, 86))
+
+
+def _is_rain_code(code: int | None) -> bool:
+    return code is not None and (51 <= code <= 67 or code in (80, 81, 82) or 95 <= code <= 99)
+
+
+def _is_fog_code(code: int | None) -> bool:
+    return code is not None and code in (45, 48)
+
+
+def classify_weather(hours: list[dict], avg_cloud: float) -> str:
+    """雪 → 雨（コードまたは降水量）→ 霧 → 雲量ラベルの順で、夜全体を1語にする。"""
+    codes = [hour.get("weatherCode") for hour in hours]
+    if any(_is_snow_code(code) for code in codes):
+        return "雪"
+    precip = [hour.get("precipitation") for hour in hours if hour.get("precipitation") is not None]
+    if any(_is_rain_code(code) for code in codes) or any(amount >= PRECIP_MIN_MM for amount in precip):
+        return "雨"
+    if any(_is_fog_code(code) for code in codes):
+        return "霧"
+    return cloud_weather_label(avg_cloud)
+
+
+def _mean(values: list[float | None]) -> float | None:
+    nums = [value for value in values if value is not None]
+    if not nums:
+        return None
+    return sum(nums) / len(nums)
+
+
+def _hour_plus_label(moment: datetime) -> str:
+    end = moment + timedelta(hours=1)
+    return f"{end.hour:02d}:00"
+
+
+def _clear_runs(hours: list[dict]) -> list[list[dict]]:
+    runs: list[list[dict]] = []
+    current: list[dict] = []
+    for hour in hours:
+        cloud = hour.get("cloudCover")
+        clear = cloud is not None and cloud <= CLEAR_CLOUD
+        continuous = not current or hour["at"] - current[-1]["at"] == timedelta(hours=1)
+        if clear and continuous:
+            current.append(hour)
+            continue
+        if len(current) >= 2:
+            runs.append(current)
+        current = [hour] if clear else []
+    if len(current) >= 2:
+        runs.append(current)
+    return runs
+
+
+def _window_from_hours(hours: list[dict]) -> dict:
+    score = sum(hour["hourScore"] for hour in hours) / len(hours)
+    return {
+        "start": hours[0]["hour"],
+        "end": _hour_plus_label(hours[-1]["at"]),
+        "score": int(round(score)),
+        "mean": score,
+    }
+
+
+def _best_block(hours: list[dict], width: int) -> dict | None:
+    best: dict | None = None
+    if len(hours) < width:
+        return None
+    for index in range(len(hours) - width + 1):
+        chunk = hours[index : index + width]
+        if any(chunk[pos + 1]["at"] - chunk[pos]["at"] != timedelta(hours=1) for pos in range(width - 1)):
+            continue
+        window = _window_from_hours(chunk)
+        if best is None or window["mean"] > best["mean"]:
+            best = window
+    return best
 
 
 def build_daily(api: dict, night_starts: list[datetime], bortle: int) -> list[dict]:
@@ -248,54 +415,109 @@ def build_daily(api: dict, night_starts: list[datetime], bortle: int) -> list[di
     rows = []
     for index, start in enumerate(night_starts):
         day_key = start.date().isoformat()
-        moon = moon_by_day.get(day_key) or {
-            "phase": 0,
-            "age": 0,
-            "illumination": 50,
-            "phaseName": "—",
-            "moonrise": None,
-            "moonset": None,
-        }
+        next_key = (start + timedelta(days=1)).date().isoformat()
+        moon = moon_by_day.get(day_key) or moon_by_day.get(next_key)
+        if moon is None and moon_by_day:
+            moon = next(iter(moon_by_day.values()))
+        if moon is None:
+            moon = {
+                "phase": 0,
+                "age": 0,
+                "illumination": 50,
+                "phaseName": "—",
+                "moonrise": None,
+                "moonset": None,
+            }
         hourly = []
-        covers = []
-        hums = []
-        down = 0
-        for hour in night_hours(start):
-            stamp = hour.strftime("%Y-%m-%dT%H:00")
+        for moment in night_hours(start):
+            stamp = moment.strftime("%Y-%m-%dT%H:00")
             rec = clouds.get(stamp) or {}
             cover = rec.get("cloud") if isinstance(rec, dict) else rec
             if cover is None:
                 continue
-            covers.append(cover)
-            hum = rec.get("humidity") if isinstance(rec, dict) else None
-            if hum is not None:
-                hums.append(hum)
-            up = moon_is_up(hour, events)
-            if not up:
-                down += 1
+            up = moon_is_up(moment, events)
+            wind = rec.get("wind") if isinstance(rec, dict) else None
+            visibility = rec.get("visibility") if isinstance(rec, dict) else None
+            humidity = rec.get("humidity") if isinstance(rec, dict) else None
+            precip = rec.get("precipitation") if isinstance(rec, dict) else None
+            code = rec.get("weatherCode") if isinstance(rec, dict) else None
+            down_flag = 0.0 if up else 1.0
+            base_score = int(round(raw_score(
+                cover, moon["illumination"], down_flag, bortle, humidity, visibility
+            )))
+            hour_score = int(round(raw_score(
+                cover, moon["illumination"], down_flag, bortle, humidity, visibility, wind
+            )))
             hourly.append(
                 {
                     "time": stamp,
-                    "hour": f"{hour.hour:02d}:00",
+                    "hour": f"{moment.hour:02d}:00",
+                    "at": moment,
                     "cloudCover": cover,
-                    "humidity": hum,
+                    "humidity": humidity,
+                    "weatherCode": code,
+                    "precipitation": None if precip is None else round(precip, 2),
+                    "visibility": visibility,
+                    "windSpeed": None if wind is None else round(wind, 1),
                     "moonUp": up,
+                    "hourScore": hour_score,
+                    "baseScore": base_score,
                 }
             )
-        if not covers:
+        if not hourly:
             continue
+        covers = [hour["cloudCover"] for hour in hourly]
+        hums = [hour["humidity"] for hour in hourly if hour["humidity"] is not None]
+        vis_values = [hour["visibility"] for hour in hourly if hour["visibility"] is not None]
+        winds = [hour["windSpeed"] for hour in hourly if hour["windSpeed"] is not None]
+        precips = [hour["precipitation"] for hour in hourly if hour["precipitation"] is not None]
+        down = sum(1 for hour in hourly if not hour["moonUp"])
         avg = int(round(sum(covers) / len(covers)))
         avg_hum = int(round(sum(hums) / len(hums))) if hums else None
-        down_ratio = down / max(1, len(hourly))
-        stars, score100, label = score_night(avg, moon["illumination"], down_ratio, bortle, avg_hum)
+        avg_vis = int(round(sum(vis_values) / len(vis_values))) if vis_values else None
+        wind_max = max(winds) if winds else None
+        wind_caution = wind_max is not None and wind_max >= WIND_CAUTION_MS
+        down_ratio = down / len(hourly)
+        _, average_score, _ = score_night(avg, moon["illumination"], down_ratio, bortle, avg_hum, avg_vis)
+        weather = classify_weather(hourly, avg)
+        runs = _clear_runs(hourly)
+        if runs:
+            clear = max(runs, key=lambda run: sum(hour["hourScore"] for hour in run) / len(run))
+            best = _window_from_hours(clear)
+            window_base = sum(hour["baseScore"] for hour in clear) / len(clear)
+            blended = int(round(average_score * CLEAR_BLEND_AVG + window_base * CLEAR_BLEND_WINDOW))
+            score100 = max(average_score, min(100, blended))
+        else:
+            best = _best_block(hourly, 2) or _best_block(hourly, 1)
+            score100 = average_score
+        if wind_caution:
+            score100 = max(0, score100 - 5)
+        if weather in BLOCKING_WEATHER:
+            score100 = min(score100, SCORE_CAP)
+        stars, label = stars_for_score(score100)
+        label = apply_moon_label(label, stars, avg, moon["illumination"], down_ratio)
+        public_hours = [
+            {key: value for key, value in hour.items() if key not in {"at", "baseScore"}}
+            for hour in hourly
+        ]
         row = {
             "date": day_key,
             "offset": index,
             "starScore": stars,
             "score100": score100,
+            "scoreAverage": average_score,
             "label": label,
+            "weather": weather,
             "cloudCover": avg,
             "humidity": avg_hum,
+            "visibility": avg_vis,
+            "windSpeed": wind_max,
+            "windCaution": wind_caution,
+            "precipitation": round(sum(precips), 2) if precips else 0.0,
+            "bestTimeStart": None if best is None else best["start"],
+            "bestTimeEnd": None if best is None else best["end"],
+            "bestTimeScore": None if best is None else best["score"],
+            "clearWindow": bool(runs),
             "moonAge": moon["age"],
             "moonIllumination": moon["illumination"],
             "moonPhase": moon["phase"],
@@ -306,7 +528,7 @@ def build_daily(api: dict, night_starts: list[datetime], bortle: int) -> list[di
             "moonDownRatio": round(down_ratio, 2),
         }
         if index < 7:
-            row["hourlyCloud"] = hourly
+            row["hourlyCloud"] = public_hours
         rows.append(row)
     return rows
 
@@ -345,8 +567,15 @@ def to_output_spot(spot: dict, daily: list[dict]) -> dict:
         "starScore": tonight.get("starScore", spot.get("starScore", 3)),
         "condition": {
             "label": tonight.get("label", "判定なし"),
+            "weather": tonight.get("weather"),
             "cloudCover": tonight.get("cloudCover", 0),
             "humidity": tonight.get("humidity"),
+            "visibility": tonight.get("visibility"),
+            "windSpeed": tonight.get("windSpeed"),
+            "windCaution": tonight.get("windCaution", False),
+            "precipitation": tonight.get("precipitation"),
+            "bestTimeStart": tonight.get("bestTimeStart"),
+            "bestTimeEnd": tonight.get("bestTimeEnd"),
             "moonPhase": tonight.get("moonPhaseName", "—"),
             "moonIllumination": tonight.get("moonIllumination", 0),
             "moonAge": tonight.get("moonAge", 0),
@@ -414,7 +643,8 @@ def main() -> int:
                 tonight = daily[0]
                 log(
                     f"[{index}/{len(spots)}] {name}: "
-                    f"★{tonight['starScore']} {tonight['score100']}点 雲量{tonight['cloudCover']}%"
+                    f"{tonight.get('weather', '')} ★{tonight['starScore']} {tonight['score100']}点 "
+                    f"雲量{tonight['cloudCover']}%"
                 )
             except Exception as exc:
                 errors.append(f"{name}: {exc}")

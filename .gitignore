@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 .DS_Store
+social_bot/nightly_card.png
+social_bot/nightly_post.txt
